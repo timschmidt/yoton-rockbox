@@ -334,3 +334,61 @@ out briefly while browsing (176 KB/s vs a ~7 KB file ring).
 **Testing.** `tools/ym03_maintest.py` boots a build from RAM in test mode and reads results after the self-reboot:
 `--wps`, `--ui` (injected keys), `--browse[-play]`, `--plugin N`, `--keys`, `--pcm`, `--faults`/`--rofaults`
 (fault logs), `--dirtime`. Patches against upstream Rockbox: `patches/`.
+
+## 14. Daily-driver optimization & bug fixes (2026-12-23)
+
+Patches `0005`–`0019` and `tools/ym03_pagelink.py` fixes address audio quality, playback stability, power behavior, and
+SRAM0 headroom while preserving full `.rock` plugin ABI compatibility (`rockbox_api = 0x604`):
+
+**Audio hardware & volume (`0007`, `0008`).** Matched the stock `AUD_DEV.DRV` DAC/PA setup (`DAC(4) |= 0x80` 16-bit
+FIFO mode, `DAC(0x28)` PA gain 7 + bit 27, `DAC(0x30)` PA bias, `DAC(0)` OSR=2, `0xbf` gain ceiling) and replaced
+software volume scaling (`HAVE_DUMMY_CODEC` / `HAVE_SW_VOLUME_CONTROL`) with a native ATJ2157 hardware DAC volume
+driver (`firmware/export/atj2157-codec.h`, `-72..0 dB` mapped to `DAC(0x14)`/`DAC(0x18)` `0x00..0xbf` at 0.375 dB/step
+with hardware soft-ramp `0x33700`, mute-on-stop, and unused ADC clock bit 0 dropped). Eliminates constant DAC buzz,
+raises usable volume range, and removes per-sample software scaling from the PCM DMA path.
+
+**Multi-track transition & gapless polish (`0013`, `0014`).** On `MEMORYSIZE < 2`,
+`audio_on_buffering(BUFFER_EVENT_BUFFER_LOW)` returned early whenever `buf_handle_remaining(last.audio_hid) > 0`,
+leaving finished Track 1 handles wedged ahead of Track 2's ring-buffer write pointer (~1 s stall on every track
+change) and losing the one-shot `BUFFER_EVENT_BUFFER_LOW` listener. Reclaiming finished tracks
+(`track_list_clear(TRACK_LIST_KEEP_NEW)` when `first_hid != current_hid`), clearing the watermark to re-arm the
+one-shot event, raising the watermark cap to `filebuflen / 2` (~24 KiB ≈ 600 ms preload runway at 320 kbps),
+skipping synchronous `UNBUFFERED_ID3` `get_metadata()` during track transitions, and adding tick-gated `yield()` in
+`sdmmc-yotonym03.c` `sd_wait_ctl()` / DMA waits deliver clean back-to-back gapless transitions (`ym03_pcm_starts = 1`,
+`codec_builtin_mp3_long_gaps = 0`, 50 ms max frame gap across 2 consecutive track changes).
+
+**UI viewport race fix (`0015`).** `lcd_update_rect()` called `atj_yield_point()` even from inside `lcd_scroll_worker()`
+and `lcd_scroll_now()`, allowing `scroll_thread` to yield before restoring `oldvp` and later overwrite the UI thread's
+active WPS viewport (causing duplicate/shifted seek bars on the Now Playing screen). Inhibiting `atj_yield_point()`
+inside `lcd_scroll_now()` / `lcd_scroll_worker()` (yielding only after `oldvp` is restored) and moving `skin_render`'s
+yield point before `set_viewport_ex()` eliminates viewport clobbering.
+
+**Main-menu Shuffle All (`0016`, `0017`).** Added a one-click `Shuffle All` entry (`GO_TO_SHUFFLE_ALL`, `shuffle_all`)
+to `apps/root_menu.c` (reorderable via `main_menu_config.rock`, zero plugin ABI change) that recursively scans `/Music`
+(or `/` fallback) with a single shared path buffer (skipping dotfiles, FAT-hidden dirs, and filetree's 50-entry
+window limit), buffers track paths in an 8 KiB pinned `buflib` block for sequential multi-block `CMD25` writes to
+`/.rockbox/shuffle_all.m3u8` (avoiding per-track `.playlist_control` single-sector SD writes), loads via
+`playlist_create()`, shuffles with `current_tick`, and launches straight into Now Playing. Raised default
+`max_files_in_playlist` on YM03 from `500` to `2000` (8 KiB in `buflib`).
+
+**RAM & page-store footprint (`0005`, `0006`, `0009`–`0012`, `ym03_pagelink.py`).** Fixed a `ym03_pagelink.py` rodata
+span continuation bug and pinned IRQ/DMA handlers; disabled the unused voice/talk subsystem (`DISABLE_VOICE`) and voice
+DSP slots; moved scroll/backlight thread stacks into unused SRAM3 space; moved `settings_list.c` descriptors (~3.6 KiB
+`.data`) and `language_strings` (`TARGET_CONST_LANGUAGE`, 3,016 B `.bss`) into paged `.rodata`; gated bring-up test
+hooks behind `-DYM03_TESTMODE` and `ATJ_TRACE` behind `-DYM03_DEBUG_TRACE`; added `DISABLE_BIDI` and `DISABLE_RESAMPLE`
+(retaining native 8–48 kHz DAC rates and `HAVE_PITCHCONTROL` ABI slots); dropped `HAVE_SW_TONE_CONTROLS` (keeping EQ
+and ReplayGain); right-sized small-RAM BSS tables (`MAX_PLAYLIST_ENTRIES = 32`, `MAX_OPEN_DIRS = 6`,
+`MAX_FILETYPES = 112`, `MAX_VIEWERS = 24`, `usb_stack = 2048 B`); trimmed `.stack` from 6 KiB to 4.5 KiB (2.5 KiB
+measured live stress peak); and added dual-ADC button chords plus Blackjack keymap.
+
+**LCD sleep & power monitoring (`0018`, `0019`).** Wired `lcd_enable(true/false)` into `backlight_hw_on()` /
+`backlight_hw_off()` so the ST7735S panel enters `SLPIN` when the backlight turns off (halting idle `scroll_engine` /
+WPS redraws), and replaced `lcd_enable()`'s 120 ms/10 ms busy-wait `mdelay()` loops with cooperative `sleep()` in
+thread context (BASEPRI == 0, IPSR == 0) so waking the screen never underruns the 98–107 ms `pcmbuf_static` window
+(keeping `mdelay()` fallback for IRQ-disabled panic paths). Wired `power_input_status()` to PMU VBUS (`PMU_STAT`
+bit 30 / `PMU_VBUSADC`) and `charging_state()` to hardware `PMU_CHGCTL` bit 18 (read-only monitoring verified against
+vendor `KEY.DRV`), aligned `_battery_voltage()` to the 10-bit 4.8 V BATADC scale (`(raw * 4800) >> 10`, 4.6875 mV/LSB
+matching `KEY.DRV` 885 ≈ 4.15 V full / 640 = 3.00 V empty), and enabled `bl_filter_first_keypress` by default on YM03.
+
+**Measured release result:** resident image `64,056 B` (down from `75,972 B`), NOR page store `384 KiB` (48/53 pages,
+5 pages / 40 KiB free), `audiobuffer = 61.69 KiB` (63,168 B — 2.78× the original `22.19 KiB`, giving a ~45 KiB file ring).
