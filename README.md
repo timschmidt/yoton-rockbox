@@ -34,6 +34,7 @@ a microSD slot, and a 128×128 LCD.
 See [FINDINGS.md](FINDINGS.md) for hardware notes. Section 13 describes the
 original port. Section 14 covers audio and memory improvements. Section 16
 covers the SD driver changes and host test results.
+For clock and voltage work, start with the [CPU and power investigation guide](docs/cpu-power.md).
 
 ## Layout
 

@@ -5,9 +5,13 @@ the screen after its self-reboot.
   ym03_maintest.py BUILDDIR [--png OUT] [--no-pages]
 
 Writes BUILDDIR/rockbox.pages to NOR (unless --no-pages), loads
-BUILDDIR/rockbox.ym03 at 0x100000 through ymon, arms the 30 s test-mode
-reboot and jumps. Afterwards the stock firmware boots; the tool switches back
-to ADFU and dumps the framebuffer (it survives) as a PNG.
+BUILDDIR/rockbox.ym03 at 0x100000 through ymon, and starts it.
+Unless --interactive is set, the test-mode fallback reboots after 60 s of
+firmware ticks unless held by the test. The tool waits for recovery mode
+and saves the surviving framebuffer as a PNG.
+
+The NOR page store is shared with the installed firmware. Use --no-pages
+only for matching pages. See docs/cpu-power.md for recovery instructions.
 """
 import argparse, os, struct, sys, time
 HERE = os.path.dirname(os.path.abspath(__file__))

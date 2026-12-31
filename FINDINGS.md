@@ -492,6 +492,8 @@ include warm boots and write/readback on cards with and without CMD23.
 
 ## 17. CPU frequency and core voltage (2026-12-31)
 
+See the [development guide](docs/cpu-power.md) for build commands, register snapshots, hardware tests and patch export.
+
 Rockbox through patch `0021` runs at a fixed 48 MHz. The YM03 target
 defines `CPU_FREQ` as 48000000. Early startup programs COREPLL to `0x88`
 and SYSCLK to `0x03000002`. USB initialization also writes COREPLL.
