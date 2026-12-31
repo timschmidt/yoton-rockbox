@@ -489,3 +489,62 @@ include warm boots and write/readback on cards with and without CMD23.
   present plus this bit as charging. Check CHG_DET phase and current
   indications at full charge before treating the icon as evidence of
   current flow. This can be investigated using reads alone.
+
+## 17. CPU frequency and core voltage (2026-12-31)
+
+Rockbox through patch `0021` runs at a fixed 48 MHz. The YM03 target
+defines `CPU_FREQ` as 48000000. Early startup programs COREPLL to `0x88`
+and SYSCLK to `0x03000002`. USB initialization also writes COREPLL.
+Both paths set the USB supply enables in `VOUT_CTL` while preserving the
+run-mode core voltage field in bits 4–0. The actual inherited setting
+has not been measured here. The battery ADC and charger status in patch
+`0019` do not report core voltage.
+
+[Orpheus clock levels](https://github.com/timschmidt/orpheus/blob/d72b252eb15223658d6583db86b20834edb1cc5f/crates/orpheus-power/src/clock.rs)
+and [clock switching](https://github.com/timschmidt/orpheus/blob/d72b252eb15223658d6583db86b20834edb1cc5f/fw/atj2157-hal/src/clock.rs)
+use the following nominal settings. These are programmed values, not
+measurements of the supply rail.
+
+| CPU MHz | Core voltage code | Nominal VDD | SPI NOR MHz |
+| ---: | ---: | ---: | ---: |
+| 24 | `0x0c` | 1.0 V | 24 |
+| 48, 96, 144 | `0x0c` | 1.0 V | 48 |
+| 192 | `0x10` | 1.1 V | 48 |
+| 288 | `0x18` | 1.3 V | 48 |
+
+Orpheus starts at 48 MHz. Its [automatic governor](https://github.com/timschmidt/orpheus/blob/d72b252eb15223658d6583db86b20834edb1cc5f/crates/orpheus-power/src/governor.rs)
+samples idle time once per second and requires two calm samples before
+lowering the clock. Playback can raise the minimum immediately. Ordinary
+MP3 playback and USB each require at least 48 MHz in automatic mode.
+Idle operation can use 24 MHz with COREPLL off, at the cost of slower
+page loads. The high-speed USB card reader caps the CPU at 96 MHz after
+[overlapping USB and SD DMA failed at 288 MHz](https://github.com/timschmidt/orpheus/blob/d72b252eb15223658d6583db86b20834edb1cc5f/docs/STATUS.md#L1307-L1319).
+That observation concerns Orpheus with a 48 MHz SD clock. Rockbox uses
+a 24 MHz SD clock.
+
+### Implications for the port
+
+* **Voltage.** Orpheus raises VDD before increasing frequency and lowers
+  it after reducing frequency. Its [PMU definitions](https://github.com/timschmidt/orpheus/blob/d72b252eb15223658d6583db86b20834edb1cc5f/crates/atj2157-pac/src/pmu.rs#L41-L55)
+  list a reset value of `0x14` (1.2 V). The boot ROM can change that value.
+  First compare read-only `VOUT_CTL & 0x1f` readings after cold NOR boot
+  and RAM boot, before and after USB initialization. If already at
+  `0x0c`, Orpheus offers no lower voltage setting at 48 MHz.
+* **Timing.** In `system-atj2157.c`, SysTick reload, microsecond time
+  conversion and `udelay()` all assume 48 MHz. Switching to 96 MHz
+  without changing those calculations would double the tick rate and
+  halve delay durations. USB initialization must also respect the
+  selected clock.
+* **Paging.** Rockbox selects a working SPI clock at boot by comparing
+  two DMA reads against polled reads. That check covers only the boot
+  clock. Orpheus temporarily uses the 24 MHz oscillator while changing
+  the PLL and adjusts the SPI divider for each level. Rockbox would need
+  a resident transition routine and verification of NOR reads across
+  transitions.
+
+Keep the current clock and voltage behavior pending measurements. A
+48/96 MHz comparison would isolate CPU performance at one nominal VDD
+in the Orpheus table. Measure current, playback underruns, page integrity,
+timekeeping and SD write/readback before drawing conclusions about runtime
+or reliability. The [Orpheus power model](https://github.com/timschmidt/orpheus/blob/d72b252eb15223658d6583db86b20834edb1cc5f/docs/plan/01-hardware.md#L319)
+uses estimates for per-level current.
