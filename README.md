@@ -1,11 +1,14 @@
 # Rockbox on the Yoton YM03
 
-A daily-driver fork of [timschmidt/yoton-rockbox](https://github.com/timschmidt/yoton-rockbox)
-porting [Rockbox](https://www.rockbox.org) to the Yoton YM03 MP3 player
-(Actions ATJ2157: Cortex-M4 at 48 MHz, 320 KiB SRAM, 8 MiB SPI NOR, microSD,
-128×128 LCD), plus the USB bring-up and flashing tools.
+This repository ports [Rockbox](https://www.rockbox.org) to the Yoton YM03 MP3 player
+and includes USB tools for testing, installation, and recovery. The tested unit
+has an Actions ATJ2157 (Cortex-M4 at 48 MHz), 320 KiB SRAM, 8 MiB SPI NOR,
+a microSD slot, and a 128×128 LCD.
 
-### Highlights of this fork (`0005`–`0019`)
+## Port highlights
+
+[JoustaGuy](https://github.com/JoustaGuy/yoton-rockbox) contributed patches
+`0005`–`0019`, page linker fixes, and the microSD assembly tool.
 
 * **Clean hardware audio (`0007`, `0008`):** Matches the stock `AUD_DEV.DRV`
   DAC/PA setup and replaces software volume scaling with a native ATJ2157
@@ -17,15 +20,15 @@ porting [Rockbox](https://www.rockbox.org) to the Yoton YM03 MP3 player
 * **Gapless transitions & smooth UI (`0013`–`0015`, `0018`):** Eliminates
   end-of-track stalls and transition stutter, fixes duplicate WPS seek bars,
   sleeps the ST7735S LCD panel with the backlight, and yields during the 120 ms
-  screen-wake delay so audio never underruns on wake.
+  screen-wake delay to reduce audio dropouts on wake.
 * **Fast main-menu `Shuffle All` & quality-of-life (`0016`, `0017`, `0019`):**
   One-click `Shuffle All` streaming 8 KiB sector-aligned `CMD25` writes to
   `/.rockbox/shuffle_all.m3u8` (up to 2000 tracks by default), real USB VBUS /
   charging status monitoring, 4.8 V BATADC scaling, `Filter First Keypress`
   enabled by default, and 6 safe bundled `.fnt` font sizes.
 
-Status, hardware notes and design: [FINDINGS.md](FINDINGS.md) (sections 13–14
-cover the current state of the port and daily-driver optimizations).
+See [FINDINGS.md](FINDINGS.md) for hardware notes. Section 13 describes the
+original port. Section 14 covers the newer patches and measurements.
 
 ## Layout
 
@@ -50,9 +53,8 @@ cover the current state of the port and daily-driver optimizations).
 
 * ARM cross-compiler (`arm-none-eabi-gcc` / `gcc-arm-none-eabi` + binutils)
 * `git`, `make`, `perl`, `gcc` (host compiler for Rockbox build tools)
-* Python 3 with `pyusb` (`python3-usb` / `pip install pyusb`); `pillow` is
-  optional for `yoton.py screenshot` / `ym03_maintest.py`
-* udev permissions for non-root USB and `/dev/sg*` access:
+* Python 3 for building, plus `pyusb` (`python3-usb` or `pip install pyusb`) for USB access
+* `lsscsi` to identify the player, plus udev permissions for non-root USB and `/dev/sg*` access:
 
 ```bash
 sudo cp 99-actions-yoton.rules /etc/udev/rules.d/
@@ -61,22 +63,19 @@ sudo udevadm control --reload-rules && sudo udevadm trigger
 
 ## Building
 
-*(Want to skip installing `arm-none-eabi-gcc` and cloning Rockbox? Extract the
-pre-built archive from the GitHub **Releases** page into your clone of this repo
-and jump straight to **Installing on a Stock Yoton YM03**.)*
-
+Use a fresh checkout for these steps. Configure Git's `user.name` and
+`user.email` before running `git am`.
 `tools/xbin` provides the `arm-elf-eabi-*` symlinks Rockbox's build system
 expects (pointing to `/usr/bin/arm-none-eabi-*`).
 
 ```bash
-git clone https://github.com/JoustaGuy/yoton-rockbox
+git clone https://github.com/timschmidt/yoton-rockbox
 cd yoton-rockbox
 
 # 1. Clone Rockbox at the matching base commit and apply all port patches
 git clone https://github.com/Rockbox/rockbox ext/rockbox
 git -C ext/rockbox checkout da70363db3f96b12af2808c9aa879b3ac9c5e8f8
 git -C ext/rockbox am "$PWD"/patches/*.patch
-# (If git reports "Committer identity unknown", configure user.name/user.email first)
 
 # 2. Configure and build the demand-paged firmware
 mkdir -p build/ym03-main
@@ -87,13 +86,28 @@ python3 tools/ym03_pagelink.py build/ym03-main link
 # 3. Build all USB/NOR helper payloads and the two-stage NOR boot stub
 make -C payloads
 
-# 4. Assemble lean .rockbox/ (loadable codecs, working plugins, failsafe WPS)
+# 4. Assemble the card files in a dedicated local output directory
 python3 tools/ym03_sdcard.py build/ym03-main sd-card
 ```
 
-*(Pass `EXTRA_DEFINES=-DYM03_TESTMODE` when building for `tools/ym03_maintest.py`
-profiling/key-injection harnesses; test hooks are compiled out of normal release
-builds.)*
+Check that `build/ym03-main/` contains both `rockbox.ym03` and `rockbox.pages`.
+The installer also uses the helpers in `payloads/`, including `ym03boot1.raw`
+and `ym03stub2.raw`. Check the card tool's summary for codecs, plugins, and
+fonts. Use a separate output directory because the tool deletes existing
+theme and font directories under the output's `.rockbox/`.
+
+For profiling or key injection with `tools/ym03_maintest.py`, build in a fresh
+build directory with `-DYM03_TESTMODE` added to the generated Makefile's
+`EXTRA_DEFINES` before running the page linker.
+
+### GitHub Actions
+
+The manual [build workflow](.github/workflows/build.yml) contributed by
+[matte-oss](https://github.com/matte-oss/yoton-rockbox) builds three helpers
+(`bootof.bin`, `wdreset.bin`, `bkflag.bin`) and attempts a standard Rockbox
+ZIP against upstream HEAD. Its `output` artifact may contain only the helpers if the
+build fails. Use the local steps above for installation because the workflow
+omits the page linker, boot stubs, and microSD assembly step.
 
 ## Installing on a Stock Yoton YM03
 
@@ -103,15 +117,13 @@ builds.)*
 
 ### 1. Enter ADFU recovery mode and verify hardware
 
-Plug in the stock player over USB (it appears as `10d6:1101` / `/dev/sg0`), then
-reboot it into boot-ROM ADFU mode (`10d6:10d6`):
+Connect the stock player (`10d6:1101`) and unmount its filesystems. Identify
+its SCSI generic device with `lsscsi -g`. Replace `/dev/sg0` throughout this
+guide with the player’s actual device before rebooting into ADFU (`10d6:10d6`).
 
 ```bash
 python3 actions_probe.py --sg /dev/sg0 adfu-reboot
 ```
-
-*(You can also enter ADFU at any time by holding **Right** while powering on or
-plugging in USB.)*
 
 Confirm this unit has the supported **ATJ2157** SoC and **8 MiB Zbit SPI NOR**:
 
@@ -133,12 +145,17 @@ python3 yoton.py nordump 0 0x800000 dumps/nor_backup_8m.bin
 python3 yoton.py nordump --descramble 0 0x800000 dumps/nor_descrambled_8m.bin
 ```
 
+Confirm that each file is exactly 8,388,608 bytes and save copies elsewhere.
+Keep the original files in `dumps/` for updates and recovery.
+
 ### 3. Stage Rockbox and install the boot stub
 
 ```bash
 python3 tools/ym03_install.py build/ym03-main stage
 python3 tools/ym03_install.py build/ym03-main flash-stub --i-have-a-backup
 ```
+
+Proceed only if staging succeeded and the installer printed `sector 0 verify: OK`.
 
 ### 4. Cold-boot into Rockbox and copy `.rockbox/` to the microSD card
 
@@ -154,8 +171,8 @@ Rockbox enumerates over USB as `10d6:1157` (`Rockbox media player`).
 * **MicroSD format:** Rockbox requires **MBR + FAT32**. Large microSD cards
   (64–256 GB) typically ship as exFAT and must be reformatted to MBR + FAT32
   first.
-* Copy the `sd-card/.rockbox` and `sd-card/Playlists` folders generated in
-  step 4 above to the root of your FAT32 microSD card, along with your music,
+* Copy the `sd-card/.rockbox` and `sd-card/Playlists` folders generated by
+  `ym03_sdcard.py` to the root of your FAT32 microSD card, along with your music,
   then safely unmount/eject.
 * **Theme / RAM note:** Avoid bitmap backdrops or full bitmap themes like
   `cabbiev2` (its RGB565 bitmaps alone require ~96 KiB vs. the YM03's ~62 KiB
@@ -166,17 +183,27 @@ Rockbox enumerates over USB as `10d6:1157` (`Rockbox media player`).
 
 ## Updating an Already-Installed Player
 
-Once the boot stub is installed and your NOR backup is safely saved, firmware
-updates only rewrite the Rockbox staging region (never sector 0):
+Build the new firmware, payloads, and card files together. Keep the original
+`dumps/nor_descrambled_8m.bin` in place for `stage`. This updates the staging
+region, including the second boot stage, and leaves sector 0 intact.
+
+Unmount the Rockbox player (`10d6:1157`) and use its SCSI generic device.
 
 ```bash
-# With Rockbox plugged in (10d6:1157, unmounted), or hold Right while plugging in:
 python3 actions_probe.py --sg /dev/sg0 adfu-reboot
-sleep 3
+```
+
+Alternatively, hold **Right** while connecting the powered-off player. Once
+ADFU (`10d6:10d6`) appears, run these commands from the repository root.
+
+```bash
 python3 tools/ym03_install.py build/ym03-main stage
 python3 yoton.py run payloads/bkflag.bin --args 1
 python3 yoton.py run payloads/wdreset.bin       # USB disconnect error is normal
 ```
+
+After reboot, copy the updated `sd-card/.rockbox/` to the card root so the
+codecs and plugins match the firmware. Preserve your settings and playlists.
 
 ## Controls & Boot Keys
 
@@ -196,8 +223,11 @@ python3 yoton.py run payloads/wdreset.bin       # USB disconnect error is normal
 | **Now Playing** | **Back** | Return to browser (hold **Back** = stop playback) |
 | **Main Menu** | **Shuffle All** | Scan `/Music` (or `/`) to `shuffle_all.m3u8`, shuffle, and play |
 
-* **Uninstall / restore stock sector 0** (in ADFU mode, with your
-  `dumps/nor_backup_8m.bin` present):
+## Restore the stock boot record
+
+Enter ADFU mode and confirm that `dumps/nor_backup_8m.bin` is the original
+raw backup from this player. This command restores only sector 0 and leaves
+the staged Rockbox data in place. Check for `sector 0 restored: OK`.
 
 ```bash
 python3 tools/ym03_install.py build/ym03-main restore-vendor

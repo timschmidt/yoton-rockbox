@@ -1,5 +1,10 @@
 # Yoton MP3 player — device investigation notes
 
+These notes are chronological. For current build, installation, and recovery
+instructions, see the [README](README.md). Section 13 records the original
+port through patch `0004`. Section 14 updates the audio, memory, playlist,
+display, and power findings through patch `0019`.
+
 Owner's own device, investigated to load fixed / updated firmware.
 Host: Fedora 43, kernel 7.2.11. All USB traffic below was read-only unless
 marked otherwise. Raw captures: `probe_msc.txt`, `probe_adfu.txt`,
@@ -392,3 +397,20 @@ matching `KEY.DRV` 885 ≈ 4.15 V full / 640 = 3.00 V empty), and enabled `bl_fi
 
 **Measured release result:** resident image `64,056 B` (down from `75,972 B`), NOR page store `384 KiB` (48/53 pages,
 5 pages / 40 KiB free), `audiobuffer = 61.69 KiB` (63,168 B — 2.78× the original `22.19 KiB`, giving a ~45 KiB file ring).
+
+## 15. Source build check (2026-12-31)
+
+All 19 patches applied to Rockbox `da70363db3f96b12af2808c9aa879b3ac9c5e8f8`.
+Rockbox configure recommended GCC 9.5.0. Using `arm-none-eabi-gcc` 15.2.0
+for the normal YM03 build produced the following files.
+
+| Output | Size or contents |
+| --- | --- |
+| `rockbox.ym03` | 64,000 bytes |
+| `rockbox.pages` | 384 KiB including the header, 27 code pages, and 20 read-only data pages |
+| `ym03boot1.raw` and `ym03stub2.raw` | 304 and 972 bytes respectively |
+| `sd-card/.rockbox/` | 7 loadable codecs, 89 plugins, 6 fonts |
+
+These counts describe the files assembled by the [build instructions](README.md#building).
+The card tool excludes six overlay stubs. File counts can vary with compiler
+output size. This check did not include flashing or running the build on a player.
