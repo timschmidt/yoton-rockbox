@@ -23,17 +23,22 @@ a microSD slot, and a 128×128 LCD.
   screen-wake delay to reduce audio dropouts on wake.
 * **Fast main-menu `Shuffle All` & quality-of-life (`0016`, `0017`, `0019`):**
   One-click `Shuffle All` streaming 8 KiB sector-aligned `CMD25` writes to
-  `/.rockbox/shuffle_all.m3u8` (up to 2000 tracks by default), real USB VBUS /
-  charging status monitoring, 4.8 V BATADC scaling, `Filter First Keypress`
+  `/.rockbox/shuffle_all.m3u8` (up to 2000 tracks by default), USB power and
+  charger enable monitoring, 4.8 V BATADC scaling, `Filter First Keypress`
   enabled by default, and 6 safe bundled `.fnt` font sizes.
+* **microSD reliability (`0020`, `0021`)** — The YM03 driver checks card
+  errors and timeouts after writes and retries unanswered initialization
+  probes on warm boots. These changes adapt techniques from
+  [Orpheus](https://github.com/timschmidt/orpheus).
 
 See [FINDINGS.md](FINDINGS.md) for hardware notes. Section 13 describes the
-original port. Section 14 covers the newer patches and measurements.
+original port. Section 14 covers audio and memory improvements. Section 16
+covers the SD driver changes and host test results.
 
 ## Layout
 
 * `patches/` – the Rockbox port as numbered patches against upstream Rockbox
-  (`0001`–`0019`, branched from Rockbox commit `da70363db3`).
+  (`0001`–`0021`, branched from Rockbox commit `da70363db3`).
 * `yoton.py` – USB access to the player: boot-ROM recovery mode (ADFU), a small
   RAM monitor (`ymon`), NOR read/write, payload execution.
 * `payloads/` – bare-metal code run from RAM or installed to NOR: the two-stage
@@ -76,6 +81,9 @@ cd yoton-rockbox
 git clone https://github.com/Rockbox/rockbox ext/rockbox
 git -C ext/rockbox checkout da70363db3f96b12af2808c9aa879b3ac9c5e8f8
 git -C ext/rockbox am "$PWD"/patches/*.patch
+
+# Optional host regression tests for the patched YM03 SD driver
+sh tests/ym03_sd.sh
 
 # 2. Configure and build the demand-paged firmware
 mkdir -p build/ym03-main

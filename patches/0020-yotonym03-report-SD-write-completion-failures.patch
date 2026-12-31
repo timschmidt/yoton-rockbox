@@ -1,0 +1,143 @@
+From 67879833d775c3584deea2438fce645a246925b6 Mon Sep 17 00:00:00 2001
+From: Timothy Schmidt <timschmidt@gmail.com>
+Date: Thu, 31 Dec 2026 17:54:15 -0500
+Subject: [PATCH 20/21] yotonym03: report SD write completion failures
+
+Check CMD13 transport and R1 errors before accepting readiness, and
+return a timeout when the card stays busy. Include completion in the
+command trace and timings. Follow the shared host CMD12 fallback when
+CMD23 is rejected. Keep read stops out of write polling.
+
+Based on the Orpheus ATJ2157 wait_ready logic (timschmidt/orpheus
+d72b252e), using the Rockbox R1 definitions.
+---
+ .../arm/atj2157/yotonym03/sdmmc-yotonym03.c   | 87 +++++++++++--------
+ 1 file changed, 51 insertions(+), 36 deletions(-)
+
+diff --git a/firmware/target/arm/atj2157/yotonym03/sdmmc-yotonym03.c b/firmware/target/arm/atj2157/yotonym03/sdmmc-yotonym03.c
+index 5933fd2..2be7182 100644
+--- a/firmware/target/arm/atj2157/yotonym03/sdmmc-yotonym03.c
++++ b/firmware/target/arm/atj2157/yotonym03/sdmmc-yotonym03.c
+@@ -24,6 +24,7 @@
+ #include "kernel.h"
+ #include "sdmmc_host.h"
+ #include "storage.h"
++#include "sd.h"
+ 
+ #define SD_DMA_CH       4
+ #define SD_TIMEOUT      (HZ / 2)
+@@ -230,13 +231,39 @@ static int sd_submit_command_raw(void *controller,
+ #define SDSTAT ((volatile uint32_t *)0x137800)
+ 
+ static uint32_t sd_rca;
+-static bool sd_last_was_write, sd_cmd23;
++static bool sd_pending_stop, sd_cmd23;
++
++/* The controller finishes before the card has programmed its flash.
++ * CMD13 can report an error even when READY_FOR_DATA is set. */
++static int sd_wait_ready(void *controller)
++{
++    struct sdmmc_host_command status = {
++        .command = SD_SEND_STATUS,
++        .argument = sd_rca,
++        .flags = SDMMC_RESP_SHORT,
++    };
++    long end = current_tick + HZ;
++    do
++    {
++        struct sdmmc_host_response resp;
++        int ret = sd_submit_command_raw(controller, &status, &resp);
++        if (ret != SDMMC_STATUS_OK)
++            return ret;
++        if (resp.data[0] & SD_R1_CARD_ERROR)
++            return SDMMC_STATUS_ERROR;
++        if ((resp.data[0] & SD_R1_READY_FOR_DATA) &&
++            SD_R1_CURRENT_STATE(resp.data[0]) == SD_TRAN)
++            return SDMMC_STATUS_OK;
++        yield();
++    } while (TIME_BEFORE(current_tick, end));
++    return SDMMC_STATUS_TIMEOUT;
++}
+ 
+ static int sd_submit_command(void *controller,
+                              const struct sdmmc_host_command *cmd,
+                              struct sdmmc_host_response *resp)
+ {
+-    struct sdmmc_host_response r;
++    struct sdmmc_host_response r = {0};
+     uint32_t t0 = 0;
+ #ifndef BOOTLOADER
+     extern bool atj_is_testmode(void);
+@@ -258,6 +285,28 @@ static int sd_submit_command(void *controller,
+         t0 = USEC_TIMER;
+     }
+     int ret = sd_submit_command_raw(controller, cmd, &r);
++
++    /* A rejected CMD23 makes the shared host fall back to CMD12. Do not
++     * poll a multi-block write until its actual terminating command. */
++    if (cmd->command == SD_GO_IDLE_STATE)
++        sd_rca = 0;
++    if (ret == SDMMC_STATUS_OK)
++    {
++        if (cmd->command == SD_SEND_RELATIVE_ADDR)
++            sd_rca = r.data[0] & 0xffff0000u;
++        else if (cmd->command == SD_SET_BLOCK_COUNT &&
++                 (r.data[0] & SD_R1_CARD_ERROR & ~SD_R1_ILLEGAL_COMMAND))
++            ret = SDMMC_STATUS_ERROR;
++        else if (sd_rca && (cmd->command == SD_WRITE_BLOCK ||
++                 (cmd->command == SD_WRITE_MULTIPLE_BLOCK && sd_cmd23) ||
++                 (cmd->command == SD_STOP_TRANSMISSION && sd_pending_stop)))
++            ret = sd_wait_ready(controller);
++    }
++    sd_pending_stop = cmd->command == SD_WRITE_MULTIPLE_BLOCK &&
++                      ret == SDMMC_STATUS_OK && !sd_cmd23;
++    sd_cmd23 = cmd->command == SD_SET_BLOCK_COUNT && ret == SDMMC_STATUS_OK &&
++               !(r.data[0] & SD_R1_ILLEGAL_COMMAND);
++
+     if (stat)
+     {
+         volatile uint32_t *e = &SDSTAT[1 + 4 * cmd->command];
+@@ -271,40 +320,6 @@ static int sd_submit_command(void *controller,
+     sd_trace((uint32_t)cmd->command << 24 | (cmd->flags & 0xffff) << 8 | (ret & 0xff),
+              SD_STATE << 16 | (r.data[0] >> 16));
+ 
+-    /* the card's address, for the status polls below */
+-    if (cmd->command == 3 && ret == SDMMC_STATUS_OK)
+-        sd_rca = r.data[0] & 0xffff0000u;
+-
+-    /* After a write the card programs its flash with DAT0 held low; this
+-     * controller does not wait for that, so poll CMD13 until the card is
+-     * back in the transfer state and ready for data. */
+-    if (ret == SDMMC_STATUS_OK && sd_rca &&
+-        (cmd->command == 24 || (cmd->command == 25 && sd_cmd23) ||
+-         (cmd->command == 12 && sd_last_was_write)))
+-    {
+-        static const struct sdmmc_host_command st = { .command = 13,
+-                                                      .flags = SDMMC_RESP_SHORT };
+-        struct sdmmc_host_command c = st;
+-        c.argument = sd_rca;
+-        long end = current_tick + HZ;
+-        while (1)
+-        {
+-            struct sdmmc_host_response sr;
+-            if (sd_submit_command_raw(controller, &c, &sr) == SDMMC_STATUS_OK &&
+-                (sr.data[0] & (1u << 8)) && ((sr.data[0] >> 9) & 0xf) == 4)
+-                break;
+-            if (TIME_AFTER(current_tick, end))
+-                break;
+-            yield();
+-        }
+-    }
+-    /* CMD25 after CMD23 ends by itself; otherwise CMD12 ends it */
+-    sd_cmd23 = (cmd->command == 23 && ret == SDMMC_STATUS_OK);
+-    if (cmd->command == 24 || cmd->command == 25)
+-        sd_last_was_write = true;
+-    else if (cmd->command == 17 || cmd->command == 18)
+-        sd_last_was_write = false;
+-
+     if (resp)
+         *resp = r;
+     return ret;
+-- 
+2.56.1
+

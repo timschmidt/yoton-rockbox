@@ -1,0 +1,64 @@
+From f69209f0308b0592768477f96f002e38f427d7b9 Mon Sep 17 00:00:00 2001
+From: Timothy Schmidt <timschmidt@gmail.com>
+Date: Thu, 31 Dec 2026 17:54:15 -0500
+Subject: [PATCH 21/21] yotonym03: retry unanswered SD interface probes on warm
+ boot
+
+Adapt the bounded CMD0/CMD8 retry from Orpheus (d72b252e) to
+the YM03 host. Treat isolated CMD8 CLNR as no response. Retain
+the legacy timeout path and leave other targets unchanged.
+---
+ .../arm/atj2157/yotonym03/sdmmc-yotonym03.c   | 30 ++++++++++++++++++-
+ 1 file changed, 29 insertions(+), 1 deletion(-)
+
+diff --git a/firmware/target/arm/atj2157/yotonym03/sdmmc-yotonym03.c b/firmware/target/arm/atj2157/yotonym03/sdmmc-yotonym03.c
+index 2be7182..2ced4e2 100644
+--- a/firmware/target/arm/atj2157/yotonym03/sdmmc-yotonym03.c
++++ b/firmware/target/arm/atj2157/yotonym03/sdmmc-yotonym03.c
+@@ -197,7 +197,9 @@ static int sd_submit_command_raw(void *controller,
+         errmask &= ~0x11u;
+     if (state & errmask)
+     {
+-        if (state & 0x8000)
++        /* CLNR alone on CMD8 indicates no response, not a bad CRC. */
++        if ((state & 0x8000) ||
++            (cmd->command == SD_SEND_IF_COND && (state & errmask) == 0x10))
+             return SDMMC_STATUS_TIMEOUT;
+         if (state & 0x0013)
+             return SDMMC_STATUS_INVALID_CRC;
+@@ -286,6 +288,32 @@ static int sd_submit_command(void *controller,
+     }
+     int ret = sd_submit_command_raw(controller, cmd, &r);
+ 
++    /* A warm card can miss the first CMD0/CMD8 pair. Retry only a
++     * missing CMD8 response. A final timeout still selects the shared
++     * host's legacy-card path. Never retry data commands here. */
++    if (cmd->command == SD_SEND_IF_COND && ret == SDMMC_STATUS_TIMEOUT)
++    {
++        const struct sdmmc_host_command idle = {
++            .command = SD_GO_IDLE_STATE,
++            .flags = SDMMC_RESP_NONE,
++        };
++        for (int retry = 0; retry < 3; retry++)
++        {
++            sleep(1);
++            int rc = sd_submit_command_raw(controller, &idle, NULL);
++            if (rc != SDMMC_STATUS_OK)
++            {
++                /* A failed reset must not be treated as a legacy card. */
++                ret = SDMMC_STATUS_ERROR;
++                break;
++            }
++            udelay(2000);
++            ret = sd_submit_command_raw(controller, cmd, &r);
++            if (ret != SDMMC_STATUS_TIMEOUT)
++                break;
++        }
++    }
++
+     /* A rejected CMD23 makes the shared host fall back to CMD12. Do not
+      * poll a multi-block write until its actual terminating command. */
+     if (cmd->command == SD_GO_IDLE_STATE)
+-- 
+2.56.1
+

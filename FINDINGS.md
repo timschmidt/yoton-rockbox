@@ -3,7 +3,8 @@
 These notes are chronological. For current build, installation, and recovery
 instructions, see the [README](README.md). Section 13 records the original
 port through patch `0004`. Section 14 updates the audio, memory, playlist,
-display, and power findings through patch `0019`.
+display, and power findings through patch `0019`. Section 16 covers SD
+patches `0020` and `0021`.
 
 Owner's own device, investigated to load fixed / updated firmware.
 Host: Fedora 43, kernel 7.2.11. All USB traffic below was read-only unless
@@ -414,3 +415,77 @@ for the normal YM03 build produced the following files.
 These counts describe the files assembled by the [build instructions](README.md#building).
 The card tool excludes six overlay stubs. File counts can vary with compiler
 output size. This check did not include flashing or running the build on a player.
+
+## 16. Hardware comparison with Orpheus (2026-12-31)
+
+[Orpheus](https://github.com/timschmidt/orpheus/tree/d72b252eb15223658d6583db86b20834edb1cc5f)
+is another firmware for the YM03. The comparison used Rockbox patches
+0001–0019 as the baseline. Patches 0020 and 0021 adapt two SD driver
+changes. Testing so far used a host computer only.
+
+### SD write completion
+
+Through patch 0019, the YM03 driver's `sd_submit_command()` polls CMD13 after CMD24, a
+CMD23-bounded CMD25, or CMD12 following a write. The loop can time out
+and return the original command's success. It also accepts READY_FOR_DATA
+in TRAN even when the response carries an error. Rockbox's shared
+`sdmmc_host.c` checks multi-block completion separately, but a single-block
+write has no such follow-up.
+
+A host test ran the original wrapper with a mocked raw command, a valid RCA,
+a successful CMD24 and a 100 Hz simulated clock. All four cases returned
+success. The first three should fail.
+
+| Simulated CMD13 outcome | Ticks elapsed |
+| --- | ---: |
+| Card never becomes ready | 101 |
+| Every poll times out | 101 |
+| Ready in TRAN with R1 ERROR (bit 19) | 0 |
+| Ready in TRAN without errors | 0 |
+
+Patch `0020` follows [Orpheus wait_ready](https://github.com/timschmidt/orpheus/blob/d72b252eb15223658d6583db86b20834edb1cc5f/fw/atj2157-hal/src/sd.rs#L319-L337).
+It propagates CMD13 failures, checks Rockbox's R1 error mask before
+readiness and returns a timeout when the card stays busy. When a card
+rejects CMD23 as illegal, the driver waits for CMD12 before polling.
+The command trace and statistics now include write completion.
+
+### Warm boot
+
+Patch `0021` adapts [Orpheus initialization retries](https://github.com/timschmidt/orpheus/blob/d72b252eb15223658d6583db86b20834edb1cc5f/fw/atj2157-hal/src/sd.rs#L260-L281).
+A card left active by other firmware may miss CMD8. The YM03 driver
+retries CMD0/CMD8 up to three times after an unanswered probe. As in
+Orpheus, it interprets isolated CLNR on CMD8 as no response. A final
+CMD8 timeout preserves Rockbox's legacy-card fallback. A failed CMD0
+or a response CRC error stops initialization.
+
+### Verification
+
+Run `sh tests/ym03_sd.sh` after applying the series. The test compiles the
+driver's command functions with simulated registers and DMA completion.
+It covers single and multiple blocks, accepted and rejected CMD23, CMD12
+after reads and writes, busy cards, error responses and initialization
+retries. All tests passed. A fresh build with Arm GCC 15.2.0 produced a
+64,200-byte resident image (+200 bytes over section 15), a 384 KiB page
+store, 7 codecs, 89 plugins and 6 fonts. On-device checks still needed
+include warm boots and write/readback on cards with and without CMD23.
+
+### Other changes worth checking on hardware
+
+* **SD timing.** Rockbox waits 500 µs after every R1b command.
+  [Orpheus checks DAT0](https://github.com/timschmidt/orpheus/blob/d72b252eb15223658d6583db86b20834edb1cc5f/fw/atj2157-hal/src/sd.rs#L233-L252)
+  (SD_STATE bit 7) with a bounded wait and retains the fixed delay if the
+  idle-line check fails. Keep CMD13 verification. Benchmark CMD12-heavy
+  transfers at 24 MHz. [Orpheus's measurements](https://github.com/timschmidt/orpheus/blob/d72b252eb15223658d6583db86b20834edb1cc5f/docs/STATUS.md#L1292-L1319)
+  combine several changes and document failures with the original delay
+  settings at 48 MHz.
+* **Volume down.** Rockbox accepts LRADC1 readings 310–549. The
+  [Orpheus decoder](https://github.com/timschmidt/orpheus/blob/d72b252eb15223658d6583db86b20834edb1cc5f/crates/orpheus-input/src/lib.rs#L107-L118)
+  stops below 380 to avoid a possible earphone detection band of 385–591.
+  [Orpheus still lists this as an open hardware check](https://github.com/timschmidt/orpheus/blob/d72b252eb15223658d6583db86b20834edb1cc5f/docs/plan/01-hardware.md#L369).
+  Measure idle and held-key values with and without earphones before
+  narrowing the range. The measured Volume Down value is already near 370.
+* **Power status.** [The PMU register definitions](https://github.com/timschmidt/orpheus/blob/d72b252eb15223658d6583db86b20834edb1cc5f/crates/atj2157-pac/src/pmu.rs#L70-L125)
+  identify CHG_CTL bit 18 as charger enable. Patch 0019 reports cable
+  present plus this bit as charging. Check CHG_DET phase and current
+  indications at full charge before treating the icon as evidence of
+  current flow. This can be investigated using reads alone.
